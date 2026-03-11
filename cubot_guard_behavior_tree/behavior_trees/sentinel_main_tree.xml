@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  sentinel_main_tree.xml
+  RoboMaster 2026 哨兵机器人战术决策行为树
+  
+  核心逻辑:
+  1. 左分支(高优先级): 保命与解控 - 血量低或虚弱状态时撤退至补给区
+     - 使用 ConditionDynamicRecover 实现残局压哨动态回血策略
+     - 使用 CheckRFID 确认踩到补给区 RFID 后才开始回血
+  2. 右分支: 阵地突击与驻守 - 导航至控制区并开启小陀螺防御
+  
+  RoboMaster 2026 规则适配:
+  - "此后,在其检测到己方补给区场地交互模块卡时,'虚弱'和无敌状态解除"
+-->
+<root BTCPP_format="4" main_tree_to_execute="SentinelMainTree">
+
+  <BehaviorTree ID="SentinelMainTree">
+    <Sequence name="Main_Sequence">
+      
+      <!-- ================================================================== -->
+      <!-- 黑板变量初始化 -->
+      <!-- ================================================================== -->
+      <!-- 控制区坐标 (x;y;z;qx;qy;qz;qw) - 根据实际场地修改 -->
+      <SetBlackboard output_key="control_zone_pose" value="5.0;0.0;0.0;0.0;0.0;0.0;1.0"/>
+      <!-- 补给区坐标 - 根据实际场地修改 -->
+      <SetBlackboard output_key="supply_zone_pose" value="-2.0;0.0;0.0;0.0;0.0;0.0;1.0"/>
+      <!-- 小陀螺角速度 (rad/s) -->
+      <SetBlackboard output_key="spin_angular_velocity" value="3.14"/>
+      <!-- 当前血量百分比 (由外部节点更新到黑板) -->
+      <SetBlackboard output_key="hp" value="100.0"/>
+      <!-- 比赛剩余时间 (秒，由外部节点更新到黑板) -->
+      <SetBlackboard output_key="match_remaining_time" value="180.0"/>
+      
+      <!-- ================================================================== -->
+      <!-- 主决策循环 - ReactiveFallback -->
+      <!-- ================================================================== -->
+      <ReactiveFallback name="Combat_Brain">
+        
+        <!-- ============================================================== -->
+        <!-- 左分支: 高优先级 - 保命与解控 -->
+        <!-- ============================================================== -->
+        <Sequence name="Emergency_Retreat">
+          
+          <!-- 触发条件: 动态残局回血策略 或 处于虚弱状态 -->
+          <ReactiveFallback name="Need_Retreat_Check">
+            <!-- 
+              ConditionDynamicRecover: 残局压哨动态回血
+              - 比赛初期: 血量需要回满才出战
+              - 比赛后期: 降低血量要求，争取更多战斗时间
+              - 使用滞回比较器防止状态抖动
+            -->
+            <ConditionDynamicRecover 
+                hp="{hp}"
+                match_remaining_time="{match_remaining_time}"
+                low_threshold="20.0"
+                default_high_threshold="100.0"
+                endgame_hp_ratio="1.5"
+                hysteresis="5.0"
+                name="Dynamic_Recover_Check"/>
+            
+            <!-- 裁判系统虚弱状态检测 -->
+            <CheckRefereeStatus 
+                status_topic="/referee/is_weakened"
+                name="Is_Weakened"/>
+          </ReactiveFallback>
+          
+          <!-- 全速导航至补给区 -->
+          <NavigateToPose 
+              goal="{supply_zone_pose}" 
+              server_name="navigate_to_pose" 
+              name="Nav_To_Supply"/>
+          
+          <!-- 
+            RFID 踩点确认 (关键!)
+            Nav2 导航存在容差误差，需要 RFID 二次确认机器人真正进入补给区
+            根据规则: "检测到己方补给区场地交互模块卡时，虚弱状态解除"
+          -->
+          <CheckRFID 
+              status_topic="/referee/rfid"
+              timeout_ms="5000"
+              supply_zone_id="0"
+              name="Wait_For_RFID_Card"/>
+          
+          <!-- 到达并确认踩点后，原地等待回血/解控 -->
+          <Sleep msec="2000" name="Wait_For_Healing"/>
+          
+        </Sequence>
+        
+        <!-- ============================================================== -->
+        <!-- 右分支: 阵地突击与驻守 -->
+        <!-- ============================================================== -->
+        <Sequence name="Assault_And_Hold">
+          
+          <!-- 动作1: 开启局部规划器避障功能 -->
+          <ToggleObstacleAvoidance 
+              enable="true" 
+              controller_server_name="controller_server"
+              critic_scale_enabled="10.0"
+              name="Enable_Avoidance"/>
+          
+          <!-- 动作2: 导航冲刺至控制区 -->
+          <NavigateToPose 
+              goal="{control_zone_pose}" 
+              server_name="navigate_to_pose" 
+              name="Nav_To_Control"/>
+          
+          <!-- 动作3: 到达后关闭避障 (防止被敌方挤出控制区) -->
+          <ToggleObstacleAvoidance 
+              enable="false"
+              controller_server_name="controller_server" 
+              critic_scale_disabled="0.0"
+              name="Disable_Avoidance"/>
+          
+          <!-- 
+            动作4: 开启小陀螺防御
+            持续返回 RUNNING 状态，保持行为树驻留在此节点
+            直到被左分支(保命分支)的更高优先级条件打断
+          -->
+          <SpinDefense 
+              angular_velocity="{spin_angular_velocity}" 
+              cmd_vel_topic="/cmd_vel_guard"
+              publish_rate="50.0"
+              name="Spin_Defense"/>
+          
+        </Sequence>
+        
+      </ReactiveFallback>
+      
+    </Sequence>
+  </BehaviorTree>
+
+</root>
